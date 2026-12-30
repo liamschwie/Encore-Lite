@@ -587,6 +587,53 @@ static std::set<std::string> loadedAtLaunch(NSString *app) {
     return out;
 }
 
+// Polymarket's Launch integrity gate shows "Unsupported Device" when its local JailbreakDetector sees a jailbroken device:
+// environment variables such as _SafeMode, rootless or traditional jailbreak paths, loaded tweak libraries (ellekit, substrate,
+// substitute, hooker, palera1n, dopamine) or a write outside its sandbox. These are the returns of those five checks in
+// PolymarketLegacy and PolymarketNativeAppStore; all are made false so the gate passes on any jailbreak. Each word is only
+// changed if the file still has the expected original, so an app update with another build is left untouched.
+struct EncoreWordPatch { uint32_t at, from, to; };
+static bool encoreApplyWordPatches(Bytes &data, const EncoreWordPatch *patches, size_t count) {
+    auto read = [&](uint32_t at) -> uint32_t {
+        return uint32_t(data[at]) | (uint32_t(data[at + 1]) << 8) | (uint32_t(data[at + 2]) << 16) | (uint32_t(data[at + 3]) << 24);
+    };
+    bool changed = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &p = patches[i];
+        if (uint64_t(p.at) + 4 > data.size()) return false;
+        uint32_t v = read(p.at);
+        if (v == p.to) continue;
+        if (v != p.from) return false;
+        changed = true;
+    }
+    if (!changed) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &p = patches[i];
+        if (read(p.at) == p.to) continue;
+        data[p.at] = uint8_t(p.to); data[p.at + 1] = uint8_t(p.to >> 8);
+        data[p.at + 2] = uint8_t(p.to >> 16); data[p.at + 3] = uint8_t(p.to >> 24);
+    }
+    return true;
+}
+static bool encorePatchPolymarketFramework(NSString *rel, Bytes &data) {
+    static const EncoreWordPatch kPolymarketLegacy[] = {
+        // Polymarket 2.8.32 (345): environment, rootless path, traditional path, suspicious dylib and sandbox checks.
+        {0xf8ad8, 0x12000260, 0x52800000}, {0xf8bc0, 0xaa1303e0, 0x52800000},
+        {0xf8db4, 0x120002c0, 0x52800000}, {0xf912c, 0x52800020, 0x52800000},
+        {0xf937c, 0x1a9f17e0, 0x52800000},
+    };
+    static const EncoreWordPatch kPolymarketNativeAppStore[] = {
+        {0x2862be4, 0x12000260, 0x52800000}, {0x2862ccc, 0xaa1303e0, 0x52800000},
+        {0x2862e30, 0x120002c0, 0x52800000}, {0x28630fc, 0x52800020, 0x52800000},
+        {0x286334c, 0x1a9f17e0, 0x52800000},
+    };
+    if ([rel hasSuffix:@"Frameworks/PolymarketLegacy.framework/PolymarketLegacy"])
+        return encoreApplyWordPatches(data, kPolymarketLegacy, sizeof(kPolymarketLegacy) / sizeof(kPolymarketLegacy[0]));
+    if ([rel hasSuffix:@"Frameworks/PolymarketNativeAppStore.framework/PolymarketNativeAppStore"])
+        return encoreApplyWordPatches(data, kPolymarketNativeAppStore, sizeof(kPolymarketNativeAppStore) / sizeof(kPolymarketNativeAppStore[0]));
+    return false;
+}
+
 // The files of an app that change, by relative path. With `embedded`, the binaries load this package's libraries from the app, and
 // it receives the install names of those that have to be there. `again`: the app was patched before, maybe by an older version.
 // `folder`: where to write the changed files at once, or nil to have them in memory. It can be the app itself, if it is a copy.
@@ -639,7 +686,9 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             signing = signingFor(out);
             out = encore_rewrite_macho(std::move(out), settings, found, exports, widget, report);
             fitProcessor(out, rel, verbose);
+            bool polymarket = encorePatchPolymarketFramework(rel, out);
             if (embedded) out = moveEmbedded(std::move(out), rel, *embedded);
+            if (polymarket && verbose) say(@"  %@: Polymarket framework patched", rel);
             if (verbose) say(@"  %@: %d redirected, %d weak, %d stand-ins", rel, report.redirected, report.weakened, report.standIns);
             for (const auto &name : report.standInNames) say(@"    stand-in: %s", name.c_str());
             for (const auto &name : report.missingNames) say(@"    nothing provides: %s", name.c_str());
@@ -649,6 +698,8 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             Bytes original = prepared ? prepare() : readFile(path);
             bool given = settings.preferHostProviders && encore_give_caches(original);
             given |= fitProcessor(original, rel, verbose);
+            bool polymarket = !encore_is_encrypted(original) && encorePatchPolymarketFramework(rel, original);
+            if (polymarket && verbose) say(@"  %@: Polymarket framework patched", rel);
             // A binary that needs nothing from us (an Objective-C or prebuilt SDK framework) keeps its original file. Encrypted
             // is fine there: it was not re-signed, so iOS still decrypts it at runtime as the App Store delivered it. Only one
             // we must edit but cannot read (still encrypted) is fatal, and an extension is skipped rather than blocking the whole app.
@@ -658,11 +709,11 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
                 if (atLaunch.count(rel.UTF8String)) fail(@"%@ is still encrypted", rel);
                 say(@"  %@: the app opens without it, what needs it will not work", rel);
             }
-            // Left as it is, but what it loads from this package is not at the system's path.
+            // Left as it is, but what it loads from this package is not at the system's path, or it needs the static patches.
             if (embedded && !encore_is_encrypted(original)) {
                 std::set<std::string> moved; signing = signingFor(original); Bytes out = moveEmbedded(std::move(original), rel, moved);
-                if (!moved.empty() || present || given) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
-            } else if ((present || given) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
+                if (!moved.empty() || present || given || polymarket) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
+            } else if ((present || given || polymarket) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
         }
     }
     if (embedded && !embedded->empty()) embedded->insert(kCompatName.UTF8String);       // the others may need it
