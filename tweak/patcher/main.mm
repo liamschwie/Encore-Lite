@@ -607,6 +607,60 @@ static std::set<std::string> loadedAtLaunch(NSString *app) {
     return out;
 }
 
+// PayPal's HceSdk and MobileProtect run integrity checks after launch and end the process when their obfuscated checks see the
+// jailbreak. These are the few checks that fail on RootHide and the MobileProtect blocks that send SIGKILL. Each word is only
+// changed if the file still has the expected original, so an app update with another SDK version is left untouched.
+struct EncoreWordPatch { uint32_t at, from, to; };
+static bool encoreApplyWordPatches(Bytes &data, const EncoreWordPatch *patches, size_t count) {
+    auto read = [&](uint32_t at) -> uint32_t {
+        return uint32_t(data[at]) | (uint32_t(data[at + 1]) << 8) | (uint32_t(data[at + 2]) << 16) | (uint32_t(data[at + 3]) << 24);
+    };
+    bool changed = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &p = patches[i];
+        if (uint64_t(p.at) + 4 > data.size()) return false;
+        uint32_t v = read(p.at);
+        if (v == p.to) continue;
+        if (v != p.from) return false;
+        changed = true;
+    }
+    if (!changed) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &p = patches[i];
+        if (read(p.at) == p.to) continue;
+        data[p.at] = uint8_t(p.to); data[p.at + 1] = uint8_t(p.to >> 8);
+        data[p.at + 2] = uint8_t(p.to >> 16); data[p.at + 3] = uint8_t(p.to >> 24);
+    }
+    return true;
+}
+static bool encorePatchPayPalFramework(NSString *rel, Bytes &data) {
+    static const EncoreWordPatch kHceSdk[] = {
+        // HceSdk 10.11.4 (703): bsearch missing-image decision, debugger/b9f checks, 0x45b35c result, late traps,
+        // 0x6b0238 initializer (cave in __TEXT padding), and a brk trap during TSPRequester setup.
+        {0x5f6d4c, 0x1a890108, 0x52806f88}, {0x5fec80, 0xb94eee68, 0x52807408},
+        {0x608cfc, 0xb94ec268, 0x52807588}, {0x5ec860, 0xb94c5668, 0x52808808},
+        {0x45b428, 0xb9406e60, 0x52800000}, {0x19739c, 0xd10083ff, 0xd65f03c0},
+        {0x3d5f14, 0xd10083ff, 0xd65f03c0}, {0x23b518, 0xf9000109, 0xd503201f},
+        {0x23b55c, 0xf90003a8, 0xd503201f}, {0x4ebf80, 0x35002da8, 0x1400016d},
+        {0x5e6748, 0xa9ba6ffc, 0x1402222e},
+        {0x66f000, 0, 0xb0000208}, {0x66f004, 0, 0x9108e108}, {0x66f008, 0, 0x900002c9},
+        {0x66f00c, 0, 0x913c0129}, {0x66f010, 0, 0xf9000109}, {0x66f014, 0, 0xa9ba6ffc},
+        {0x66f018, 0, 0x17fdddcd},
+    };
+    static const EncoreWordPatch kMobileProtect[] = {
+        {0x212e0, 0xd2800290, 0xd65f03c0}, {0x25fb0, 0xd2800290, 0xd65f03c0},
+        {0x26080, 0xd2800290, 0xd65f03c0}, {0x260ec, 0xd2800290, 0xd65f03c0},
+        {0x2760c, 0xd2800290, 0xd65f03c0}, {0x294e0, 0xd2800290, 0xd65f03c0},
+        {0x29ac8, 0xd2800290, 0xd65f03c0}, {0x2f474, 0xd2800290, 0xd65f03c0},
+        {0x33ea0, 0xd2800290, 0xd65f03c0}, {0x350f0, 0xd2800290, 0xd65f03c0},
+    };
+    if ([rel hasSuffix:@"Frameworks/HceSdk.framework/HceSdk"])
+        return encoreApplyWordPatches(data, kHceSdk, sizeof(kHceSdk) / sizeof(kHceSdk[0]));
+    if ([rel hasSuffix:@"Frameworks/MobileProtect.framework/MobileProtect"])
+        return encoreApplyWordPatches(data, kMobileProtect, sizeof(kMobileProtect) / sizeof(kMobileProtect[0]));
+    return false;
+}
+
 // The files of an app that change, by relative path. With `embedded`, the binaries load this package's libraries from the app, and
 // it receives the install names of those that have to be there. `again`: the app was patched before, maybe by an older version.
 // `folder`: where to write the changed files at once, or nil to have them in memory. It can be the app itself, if it is a copy.
@@ -661,7 +715,9 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             out = encore_rewrite_macho(std::move(out), settings, found, exports, widget, report);
             if (withoutHooks()) encore_name_fields(out);
             fitProcessor(out, rel, verbose);
+            bool paypal = encorePatchPayPalFramework(rel, out);
             if (embedded) out = moveEmbedded(std::move(out), rel, *embedded);
+            if (paypal && verbose) say(@"  %@: PayPal framework patched", rel);
             if (verbose) say(@"  %@: %d redirected, %d weak, %d stand-ins", rel, report.redirected, report.weakened, report.standIns);
             for (const auto &name : report.standInNames) say(@"    stand-in: %s", name.c_str());
             for (const auto &name : report.missingNames) say(@"    nothing provides: %s", name.c_str());
@@ -672,6 +728,8 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             bool given = settings.preferHostProviders && encore_give_caches(original);
             given |= withoutHooks() && encore_name_fields(original);
             given |= fitProcessor(original, rel, verbose);
+            bool paypal = !encore_is_encrypted(original) && encorePatchPayPalFramework(rel, original);
+            if (paypal && verbose) say(@"  %@: PayPal framework patched", rel);
             // A binary that needs nothing from us (an Objective-C or prebuilt SDK framework) keeps its original file. Encrypted
             // is fine there: it was not re-signed, so iOS still decrypts it at runtime as the App Store delivered it. Only one
             // we must edit but cannot read (still encrypted) is fatal, and an extension is skipped rather than blocking the whole app.
@@ -681,11 +739,11 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
                 if (atLaunch.count(rel.UTF8String)) fail(@"%@ is still encrypted", rel);
                 say(@"  %@: the app opens without it, what needs it will not work", rel);
             }
-            // Left as it is, but what it loads from this package is not at the system's path.
+            // Left as it is, but what it loads from this package is not at the system's path, or it needs the static patches.
             if (embedded && !encore_is_encrypted(original)) {
                 std::set<std::string> moved; signing = signingFor(original); Bytes out = moveEmbedded(std::move(original), rel, moved);
-                if (!moved.empty() || present || given) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
-            } else if ((present || given) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
+                if (!moved.empty() || present || given || paypal) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
+            } else if ((present || given || paypal) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
         }
     }
     if (embedded && !embedded->empty()) embedded->insert(kCompatName.UTF8String);       // the others may need it
