@@ -610,6 +610,11 @@ static std::set<std::string> loadedAtLaunch(NSString *app) {
 // PayPal's HceSdk and MobileProtect run integrity checks after launch and end the process when their obfuscated checks see the
 // jailbreak. These are the few checks that fail on RootHide and the MobileProtect blocks that send SIGKILL. Each word is only
 // changed if the file still has the expected original, so an app update with another SDK version is left untouched.
+// Polymarket's Launch integrity gate shows "Unsupported Device" when its local JailbreakDetector sees a jailbroken device:
+// environment variables such as _SafeMode, rootless or traditional jailbreak paths, loaded tweak libraries (ellekit, substrate,
+// substitute, hooker, palera1n, dopamine) or a write outside its sandbox. These are the returns of those five checks in
+// PolymarketLegacy and PolymarketNativeAppStore; all are made false so the gate passes on any jailbreak. Each word is only
+// changed if the file still has the expected original, so an app update with another build is left untouched.
 struct EncoreWordPatch { uint32_t at, from, to; };
 static bool encoreApplyWordPatches(Bytes &data, const EncoreWordPatch *patches, size_t count) {
     auto read = [&](uint32_t at) -> uint32_t {
@@ -658,6 +663,24 @@ static bool encorePatchPayPalFramework(NSString *rel, Bytes &data) {
         return encoreApplyWordPatches(data, kHceSdk, sizeof(kHceSdk) / sizeof(kHceSdk[0]));
     if ([rel hasSuffix:@"Frameworks/MobileProtect.framework/MobileProtect"])
         return encoreApplyWordPatches(data, kMobileProtect, sizeof(kMobileProtect) / sizeof(kMobileProtect[0]));
+    return false;
+}
+static bool encorePatchPolymarketFramework(NSString *rel, Bytes &data) {
+    static const EncoreWordPatch kPolymarketLegacy[] = {
+        // Polymarket 2.8.32 (345): environment, rootless path, traditional path, suspicious dylib and sandbox checks.
+        {0xf8ad8, 0x12000260, 0x52800000}, {0xf8bc0, 0xaa1303e0, 0x52800000},
+        {0xf8db4, 0x120002c0, 0x52800000}, {0xf912c, 0x52800020, 0x52800000},
+        {0xf937c, 0x1a9f17e0, 0x52800000},
+    };
+    static const EncoreWordPatch kPolymarketNativeAppStore[] = {
+        {0x2862be4, 0x12000260, 0x52800000}, {0x2862ccc, 0xaa1303e0, 0x52800000},
+        {0x2862e30, 0x120002c0, 0x52800000}, {0x28630fc, 0x52800020, 0x52800000},
+        {0x286334c, 0x1a9f17e0, 0x52800000},
+    };
+    if ([rel hasSuffix:@"Frameworks/PolymarketLegacy.framework/PolymarketLegacy"])
+        return encoreApplyWordPatches(data, kPolymarketLegacy, sizeof(kPolymarketLegacy) / sizeof(kPolymarketLegacy[0]));
+    if ([rel hasSuffix:@"Frameworks/PolymarketNativeAppStore.framework/PolymarketNativeAppStore"])
+        return encoreApplyWordPatches(data, kPolymarketNativeAppStore, sizeof(kPolymarketNativeAppStore) / sizeof(kPolymarketNativeAppStore[0]));
     return false;
 }
 
@@ -716,8 +739,10 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             if (withoutHooks()) encore_name_fields(out);
             fitProcessor(out, rel, verbose);
             bool paypal = encorePatchPayPalFramework(rel, out);
+            bool polymarket = encorePatchPolymarketFramework(rel, out);
             if (embedded) out = moveEmbedded(std::move(out), rel, *embedded);
             if (paypal && verbose) say(@"  %@: PayPal framework patched", rel);
+            if (polymarket && verbose) say(@"  %@: Polymarket framework patched", rel);
             if (verbose) say(@"  %@: %d redirected, %d weak, %d stand-ins", rel, report.redirected, report.weakened, report.standIns);
             for (const auto &name : report.standInNames) say(@"    stand-in: %s", name.c_str());
             for (const auto &name : report.missingNames) say(@"    nothing provides: %s", name.c_str());
@@ -729,7 +754,9 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             given |= withoutHooks() && encore_name_fields(original);
             given |= fitProcessor(original, rel, verbose);
             bool paypal = !encore_is_encrypted(original) && encorePatchPayPalFramework(rel, original);
+            bool polymarket = !encore_is_encrypted(original) && encorePatchPolymarketFramework(rel, original);
             if (paypal && verbose) say(@"  %@: PayPal framework patched", rel);
+            if (polymarket && verbose) say(@"  %@: Polymarket framework patched", rel);
             // A binary that needs nothing from us (an Objective-C or prebuilt SDK framework) keeps its original file. Encrypted
             // is fine there: it was not re-signed, so iOS still decrypts it at runtime as the App Store delivered it. Only one
             // we must edit but cannot read (still encrypted) is fatal, and an extension is skipped rather than blocking the whole app.
@@ -742,8 +769,8 @@ static std::vector<Change> rewriteApp(NSString *app, const RewriteSettings &sett
             // Left as it is, but what it loads from this package is not at the system's path, or it needs the static patches.
             if (embedded && !encore_is_encrypted(original)) {
                 std::set<std::string> moved; signing = signingFor(original); Bytes out = moveEmbedded(std::move(original), rel, moved);
-                if (!moved.empty() || present || given || paypal) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
-            } else if ((present || given || paypal) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
+                if (!moved.empty() || present || given || paypal || polymarket) { embedded->insert(moved.begin(), moved.end()); changed(rel, std::move(out), signing); }
+            } else if ((present || given || paypal || polymarket) && !encore_is_encrypted(original)) { signing = signingFor(original); changed(rel, std::move(original), signing); }
         }
     }
     if (embedded && !embedded->empty()) embedded->insert(kCompatName.UTF8String);       // the others may need it
